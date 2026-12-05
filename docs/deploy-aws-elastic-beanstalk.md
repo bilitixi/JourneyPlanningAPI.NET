@@ -1,99 +1,51 @@
-# Deploying to AWS (Elastic Beanstalk + RDS + CloudFront)
+# Deploying to AWS (Elastic Beanstalk + CloudFront + Amplify Hosting)
 
-This sets up the API and the React frontend ([journeyplanninguidraft](https://github.com/bilitixi/journeyplanninguidraft))
-on AWS:
-
-```
-                         https://dxxxx.cloudfront.net  (or your own domain)
-                                       │
-                                  CloudFront
-                     ┌─────────────────┴──────────────────┐
-              /api/* │                                    │ everything else
-                     ▼                                    ▼
-   Elastic Beanstalk (one EC2 instance,          S3 bucket (private)
-   .NET 8 on Amazon Linux 2023)                  React build
-                     │
-                     ▼
-     PostgreSQL: Neon (option A) or RDS (option B)
-```
-
-- The browser only talks to CloudFront, which provides HTTPS. The frontend calls the API on the same address
-  (`/api/...`), so no CORS setup is needed.
-- The API runs on a single-instance Elastic Beanstalk environment, which has no load balancer and therefore no
-  HTTPS of its own. CloudFront adds the HTTPS.
-- GitHub Actions deploys both apps on every push to `main`, signing in to AWS with OIDC, so no AWS keys are
-  stored in GitHub.
-
-Rough monthly cost in us-east-1 at low traffic: EC2 t4g.micro about $6, its public IPv4 address about $3.65,
-disk about $1, S3 and CloudFront under $1. **About $11/month with Neon's free plan**, or about $25/month with RDS
-(db.t4g.micro about $12 plus 20 GB storage about $2.30). New AWS accounts get free-tier credits that cover this for a
-while. Check current prices for your region.
-
-Pick one region (for example `us-east-1`) and create everything below in it, except where noted.
-
-## 1. Database
-
-### Option A: Neon
-
-Neon runs on AWS. Create the Elastic Beanstalk environment **in the same AWS region as your Neon project** (shown in
-the Neon console, e.g. *AWS US East (N. Virginia)* = `us-east-1`). Every API request makes a few database queries,
-and crossing regions would add tens of milliseconds to each one.
-
-In the Neon console → your project → **Connect**: pick the branch and database, turn **Connection pooling off**
-(the API is a single server with its own connection pool, so Neon's pooler isn't needed), and copy the connection
-string. It looks like:
+This sets up the API on AWS, with the React frontend
+([journeyplanninguidraft](https://github.com/bilitixi/journeyplanninguidraft)) on AWS Amplify Hosting and the
+database on Neon:
 
 ```
-postgresql://<user>:<password>@ep-xxxx.<region>.aws.neon.tech/<database>?sslmode=require&channel_binding=require
+   https://main.xxxx.amplifyapp.com              https://dxxxx.cloudfront.net
+   Amplify Hosting (React app)  ── /api/... ──▶  CloudFront (HTTPS)
+   builds from GitHub on push to main                  │ HTTP
+                                                       ▼
+                                     Elastic Beanstalk (one EC2 instance,
+                                     .NET 8 on Amazon Linux 2023)
+                                                       │ TLS
+                                                       ▼
+                                          Neon PostgreSQL (same region)
 ```
 
-Use it as `DATABASE_URL` as it is (`channel_binding` is ignored; the connection is still encrypted). If the API
-already uses this Neon database on Render, the data and accounts carry over as they are.
+- The single-instance Elastic Beanstalk environment has no load balancer, so no HTTPS of its own. A CloudFront
+  distribution in front of it provides the HTTPS address the frontend calls.
+- The frontend and the API are on different addresses, so the API's `CORS_ORIGINS` must list the frontend's.
+- Amplify builds the frontend itself on every push to `main`. GitHub Actions
+  ([deploy-elasticbeanstalk.yml](../.github/workflows/deploy-elasticbeanstalk.yml)) deploys the API, signing in to
+  AWS with OIDC, so no AWS keys are stored in GitHub.
 
-On Neon's free plan the database suspends after a few minutes without queries; the first request after that waits
-a moment while it resumes. Skip step 2c: the Elastic Beanstalk instance reaches Neon over the internet.
+Rough monthly cost at low traffic: EC2 t4g.micro/t3.micro about $6–8, its public IPv4 address about $3.65, disk about
+$1, CloudFront and Amplify a few cents, Neon free plan $0. **About $11–13/month.** Check current prices for your
+region.
 
-### Option B: RDS PostgreSQL
+Create everything in **the AWS region of your Neon project** (Neon console → project → Settings, e.g. "AWS Asia
+Pacific 2 (Sydney)" = `ap-southeast-2`). Every API request makes a few database queries, and crossing regions adds
+tens to hundreds of milliseconds to each.
 
-RDS console → **Create database**:
+Before starting, merge the deployment changes into `main` in both repos, and if the console says "The security token
+included in the request is invalid", sign out and back in.
 
-| Setting | Value |
-|---|---|
-| Creation method | Standard create |
-| Engine | PostgreSQL (latest 16 or 17 version) |
-| Templates | Free tier (or Dev/Test) |
-| Deployment | Single-AZ DB instance |
-| DB instance identifier | `journey-planning-db` |
-| Master username | `postgres` |
-| Credentials management | Self managed. Set a strong password of letters and digits only, so it needs no escaping in a URL. |
-| Instance class | `db.t4g.micro` |
-| Storage | gp3, 20 GB, turn off storage autoscaling if you want a fixed bill |
-| Compute resource | Don't connect to an EC2 compute resource |
-| VPC | Default VPC |
-| Public access | **No** |
-| VPC security group | Create new: `journey-db-sg` |
-| Additional configuration → Initial database name | `journey_planning` |
-| Backup retention | 7 days |
+## 1. IAM roles for Elastic Beanstalk (once per AWS account)
 
-When it's available, copy the **Endpoint** from the *Connectivity & security* tab. Your connection URL is:
+IAM → **Roles** → **Create role** → *AWS service* → service **Elastic Beanstalk**. Do this twice:
 
-```
-postgresql://postgres:<PASSWORD>@<ENDPOINT>:5432/journey_planning?sslmode=require
-```
+| Use case | Policies | Role name |
+|---|---|---|
+| **Elastic Beanstalk - Compute** (used by the EC2 server) | keep the preselected ones; make sure `AWSElasticBeanstalkWebTier` is included | `aws-elasticbeanstalk-ec2-role` |
+| **Elastic Beanstalk - Environment** (used by the Beanstalk service) | keep the preselected ones | `aws-elasticbeanstalk-service-role` |
 
-The app creates its tables on first start.
+## 2. Elastic Beanstalk environment
 
-## 2. API: Elastic Beanstalk
-
-### 2a. Instance role (once per AWS account)
-
-Elastic Beanstalk needs an IAM role for its EC2 instances. If `aws-elasticbeanstalk-ec2-role` doesn't exist yet in
-IAM → Roles: **Create role** → *AWS service*, use case **EC2** → attach `AWSElasticBeanstalkWebTier` → name it
-`aws-elasticbeanstalk-ec2-role`.
-
-### 2b. Create the environment
-
-Elastic Beanstalk console → **Create environment**:
+Elastic Beanstalk → **Create environment**:
 
 | Setting | Value |
 |---|---|
@@ -103,109 +55,88 @@ Elastic Beanstalk console → **Create environment**:
 | Domain | e.g. `journey-planning-api` → `journey-planning-api.<region>.elasticbeanstalk.com` |
 | Platform | .NET Core on Linux, branch **.NET 8 running on 64bit Amazon Linux 2023** |
 | Application code | Sample application (GitHub Actions deploys the real one) |
-| Presets | **Single instance** |
-| Service role | Create and use new service role |
+| Presets | **Single instance** (it gets a public Elastic IP automatically) |
+| Service role | Use an existing service role → `aws-elasticbeanstalk-service-role` |
 | EC2 instance profile | `aws-elasticbeanstalk-ec2-role` |
-| VPC | Default VPC; **Public IP address: activated**; pick all subnets |
-| Database | Leave empty (the database from step 1 is separate, so it survives if you delete the environment) |
-| Instance types | Architecture `arm64`, `t4g.micro` (or `x86_64`, `t3.micro`) |
-| Health reporting | Enhanced (free) |
+| VPC / subnets | Default VPC, all its (public) subnets |
+| Database | Leave off (Neon) |
+| Root volume, security groups | Defaults |
+| Instance types | `t3.micro`, or architecture `arm64` with `t4g.micro` |
+| Health reporting | Enhanced |
 | Managed platform updates | Activated |
 
-Under **Environment properties** add:
+**Environment properties** (on the *Updates, monitoring, and logging* step, or later under **Configuration →
+Updates, monitoring, and logging → Edit**):
 
 | Name | Value |
 |---|---|
-| `DATABASE_URL` | the connection string from step 1 |
-| `JWT_SECRET_KEY` | a long random string (e.g. `openssl rand -base64 48`). Reuse the Render value to keep existing logins valid. |
-| `FRONTEND_URL` | leave for now; set it in step 4 |
+| `DATABASE_URL` | Neon connection string, from Neon's **Connect** dialog with **connection pooling off** |
+| `JWT_SECRET_KEY` | Same value as on Render, so existing logins stay valid |
 | `OPENWEATHER_API_KEY` | your key |
 | `OPENROUTER_API_KEY` | your key (optional) |
-| `MAILGUN_API_KEY` + `MAILGUN_DOMAIN` | for verification/reset emails. SMTP (`MAIL_*` on port 587) also works from AWS. |
+| `MAILGUN_API_KEY` / `MAILGUN_DOMAIN` | for verification and reset emails |
+| `CORS_ORIGINS`, `FRONTEND_URL` | set in step 5, once the Amplify address exists |
 
-`PORT=5000` is set by `deploy/elasticbeanstalk/.ebextensions/01-environment.config`; don't change it.
+Don't set `PORT` (the repo sets it to 5000) or any `MYSQL_*` variable (`MYSQL_URL` would win over `DATABASE_URL`).
 
-Environment properties are visible to anyone with access to the Elastic Beanstalk console. That's acceptable for a
-personal account; for a shared account, keep the secrets in AWS Secrets Manager instead.
+When the environment is green, `http://journey-planning-api.<region>.elasticbeanstalk.com` shows AWS's sample page.
 
-### 2c. Let the API reach the database (RDS only)
+## 3. CloudFront: HTTPS for the API
 
-1. EC2 console → **Instances** → the instance named `journey-planning-api` → **Security** tab. Note its security
-   group (`awseb-e-...-AWSEBSecurityGroup-...`).
-2. EC2 → **Security Groups** → `journey-db-sg` → **Edit inbound rules** → add *PostgreSQL* (TCP 5432) with that
-   security group as the source. Remove any other inbound rule there.
-
-## 3. Frontend: S3 bucket and CloudFront
-
-### 3a. S3 bucket
-
-S3 → **Create bucket**: a globally unique name such as `journey-planning-frontend-<something>`, same region, **Block
-all public access: on** (the default). Don't turn on static website hosting; CloudFront reads the bucket directly.
-
-### 3b. CloudFront function for page routes
-
-The React app uses routes like `/dashboard` and `/journeys/5` that don't exist as files. This function serves
-`index.html` for them. CloudFront's "custom error pages" would also do that, but they would replace the API's own
-404 responses too.
-
-CloudFront → **Functions** → **Create function** `spa-rewrite` (runtime `cloudfront-js-2.0`), paste the code from
-[`aws/cloudfront-spa-rewrite.js`](https://github.com/bilitixi/journeyplanninguidraft/blob/main/aws/cloudfront-spa-rewrite.js)
-in the frontend repo, **Save**, then **Publish**.
-
-### 3c. Distribution
-
-CloudFront → **Create distribution**. If the console asks you to choose a pricing plan, pay-as-you-go costs pennies at
-this traffic.
-
-Default origin and behavior (the frontend):
+CloudFront → **Create distribution** (choose pay-as-you-go if asked about a pricing plan):
 
 | Setting | Value |
 |---|---|
-| Origin domain | the S3 bucket |
-| Origin access | **Origin access control settings** → create a new OAC |
-| Viewer protocol policy | Redirect HTTP to HTTPS |
-| Cache policy | CachingOptimized |
-| Function associations → Viewer request | CloudFront Functions → `spa-rewrite` |
-| Web Application Firewall | Do not enable (it costs extra) |
-| Default root object | `index.html` |
-
-After creating it, CloudFront shows a bucket policy to copy: paste it into the bucket's **Permissions → Bucket
-policy**.
-
-Then add the API. In the distribution:
-
-1. **Origins → Create origin**: origin domain `journey-planning-api.<region>.elasticbeanstalk.com`, protocol
-   **HTTP only**, port 80, response timeout **60** seconds (AI recommendations can be slow).
-2. **Behaviors → Create behavior**:
-
-| Setting | Value |
-|---|---|
-| Path pattern | `/api/*` |
-| Origin | the Elastic Beanstalk origin |
+| Origin | type **Other** / custom origin; domain `journey-planning-api.<region>.elasticbeanstalk.com` |
+| Origin protocol | **HTTP only**, port 80 |
+| Origin response timeout | **60** seconds (AI recommendations can be slow) |
 | Viewer protocol policy | Redirect HTTP to HTTPS |
 | Allowed HTTP methods | GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE |
 | Cache policy | **CachingDisabled** |
-| Origin request policy | **AllViewerExceptHostHeader** (passes the `Authorization` header and query strings) |
+| Origin request policy | **AllViewerExceptHostHeader** (passes the `Authorization` header, CORS headers and query strings) |
+| Web Application Firewall | Do not enable (costs extra) |
 
-Note the distribution's domain name (`dxxxx.cloudfront.net`) and ID.
+Note the distribution's domain name, `dxxxx.cloudfront.net`. Once it has finished deploying,
+`https://dxxxx.cloudfront.net/` shows the sample page over HTTPS.
 
-## 4. Point the API's email links at the site
+## 4. Amplify Hosting: the frontend
 
-Elastic Beanstalk → environment → **Configuration → Updates, monitoring, and logging → Environment properties**: set
-`FRONTEND_URL` to `https://dxxxx.cloudfront.net` (or your own domain from step 7).
+Amplify → **Create new app** → **GitHub** → authorize Amplify for the `journeyplanninguidraft` repository → branch
+`main`.
 
-## 5. Let GitHub Actions deploy
+- Build settings: keep the detected ones (`npm ci`, `npm run build`, output directory `build`).
+- **Advanced settings → Environment variables:** `REACT_APP_API_URL` = `https://dxxxx.cloudfront.net` (no trailing
+  slash). It's built into the app, so after changing it, redeploy.
+- **Save and deploy.**
 
-### 5a. OIDC provider (once per AWS account)
+Then in the app → **Hosting → Rewrites and redirects → Manage redirects → Add rewrite**, so that routes like
+`/dashboard` load the app instead of a 404:
 
-IAM → **Identity providers → Add provider**: OpenID Connect, URL `https://token.actions.githubusercontent.com`,
-audience `sts.amazonaws.com`.
+- Source address:
+  `</^[^.]+$|\.(?!(css|gif|ico|jpg|js|png|txt|svg|woff|woff2|ttf|map|json|webp)$)([^.]+$)/>`
+- Target address: `/index.html`
+- Type: **200 (Rewrite)**
 
-### 5b. Deploy role
+Note the app's address, `https://main.xxxx.amplifyapp.com`.
 
-IAM → **Roles → Create role** → *Web identity*, provider `token.actions.githubusercontent.com`, audience
-`sts.amazonaws.com`, GitHub organization `bilitixi` → name it `github-deploy-journey-planning`. Then
-replace its **Trust relationships** with the following, so only pushes to `main` in these two repos can use it:
+## 5. Tell the API where the frontend is
+
+Elastic Beanstalk → environment → **Configuration → Updates, monitoring, and logging → Edit → Environment
+properties**:
+
+| Name | Value |
+|---|---|
+| `CORS_ORIGINS` | `https://main.xxxx.amplifyapp.com,localhost` (add your own domain later, comma-separated) |
+| `FRONTEND_URL` | `https://main.xxxx.amplifyapp.com` (base of the links in verification and reset emails) |
+
+## 6. Let GitHub Actions deploy the API
+
+1. IAM → **Identity providers → Add provider**: OpenID Connect, URL `https://token.actions.githubusercontent.com`,
+   audience `sts.amazonaws.com` (once per account).
+2. IAM → **Roles → Create role** → *Web identity*: provider `token.actions.githubusercontent.com`, audience
+   `sts.amazonaws.com`, GitHub organization `bilitixi`, repository `JourneyPlanningAPI.NET`, branch `main` →
+   permission **`AdministratorAccess-AWSElasticBeanstalk`** → name `github-deploy-journey-planning`. Its trust
+   policy should end up as:
 
 ```json
 {
@@ -219,79 +150,51 @@ replace its **Trust relationships** with the following, so only pushes to `main`
       "Action": "sts:AssumeRoleWithWebIdentity",
       "Condition": {
         "StringEquals": { "token.actions.githubusercontent.com:aud": "sts.amazonaws.com" },
-        "StringLike": {
-          "token.actions.githubusercontent.com:sub": [
-            "repo:bilitixi/JourneyPlanningAPI.NET:ref:refs/heads/main",
-            "repo:bilitixi/journeyplanninguidraft:ref:refs/heads/main"
-          ]
-        }
+        "StringLike": { "token.actions.githubusercontent.com:sub": "repo:bilitixi/JourneyPlanningAPI.NET:ref:refs/heads/main" }
       }
     }
   ]
 }
 ```
 
-Permissions:
+3. In this repo: **Settings → Secrets and variables → Actions → Variables**:
 
-- Attach the managed policy `AdministratorAccess-AWSElasticBeanstalk` (needed to deploy to Elastic Beanstalk).
-- Add an inline policy for the frontend deploy:
+| Variable | Value |
+|---|---|
+| `AWS_REGION` | e.g. `ap-southeast-2` |
+| `AWS_ROLE_ARN` | `arn:aws:iam::<ACCOUNT_ID>:role/github-deploy-journey-planning` |
+| `EB_APPLICATION` | `journey-planning` |
+| `EB_ENVIRONMENT` | `journey-planning-api` |
 
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    { "Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::<BUCKET>" },
-    { "Effect": "Allow", "Action": ["s3:PutObject", "s3:DeleteObject"], "Resource": "arn:aws:s3:::<BUCKET>/*" },
-    {
-      "Effect": "Allow",
-      "Action": "cloudfront:CreateInvalidation",
-      "Resource": "arn:aws:cloudfront::<ACCOUNT_ID>:distribution/<DISTRIBUTION_ID>"
-    }
-  ]
-}
-```
+The workflow skips itself until `EB_ENVIRONMENT` is set.
 
-### 5c. Repository variables
+## 7. Deploy and check
 
-In each GitHub repo: **Settings → Secrets and variables → Actions → Variables** (these are not secrets: the role
-can only be used from these repos' `main` branch).
+1. **Actions → Deploy to AWS Elastic Beanstalk → Run workflow** on `main` (about 5 minutes). From then on every push
+   to `main` deploys.
+2. `https://dxxxx.cloudfront.net/` shows `Hello World!` and `https://dxxxx.cloudfront.net/api/journeys` shows
+   `{"error":"Token is missing"}`. The API exits at startup if it can't reach the database, so this also means the
+   database connection works.
+3. `https://main.xxxx.amplifyapp.com/`: log in (or register and check the verification email) and create a journey.
 
-| Repo | Variable | Value |
-|---|---|---|
-| both | `AWS_REGION` | e.g. `us-east-1` |
-| both | `AWS_ROLE_ARN` | `arn:aws:iam::<ACCOUNT_ID>:role/github-deploy-journey-planning` |
-| JourneyPlanningAPI.NET | `EB_APPLICATION` | `journey-planning` |
-| JourneyPlanningAPI.NET | `EB_ENVIRONMENT` | `journey-planning-api` |
-| journeyplanninguidraft | `S3_BUCKET` | the bucket name |
-| journeyplanninguidraft | `CLOUDFRONT_DISTRIBUTION_ID` | the distribution ID |
+If the deploy fails or the environment turns red: Elastic Beanstalk → environment → **Logs → Request logs → Last 100
+lines**, `web.stdout.log`. `Could not initialise the database` means a wrong `DATABASE_URL`. If the site loads but
+every request fails, open the browser's developer console: a CORS error means `CORS_ORIGINS` doesn't exactly match
+the Amplify address.
 
-The deploy workflows skip themselves until `EB_ENVIRONMENT` / `S3_BUCKET` are set.
+## 8. Optional
 
-## 6. First deploy and check
+- **Your own domain** (e.g. `journeyplanningapp.bilitixi.org`): Amplify → **Hosting → Custom domains** issues the
+  certificate and shows the DNS records to add. Then add the domain to `CORS_ORIGINS` and set `FRONTEND_URL` to it.
+  For a custom API domain too (e.g. `api.bilitixi.org`), request a certificate in **ACM in us-east-1** (CloudFront
+  only uses certificates from there), add it to the distribution's alternate domain names, add a CNAME to
+  `dxxxx.cloudfront.net`, and change `REACT_APP_API_URL` in Amplify.
+- **Only allow traffic through CloudFront:** in the environment's security group (EC2 → Security Groups →
+  `awseb-...`), change the inbound HTTP rule's source from `0.0.0.0/0` to the managed prefix list
+  `com.amazonaws.global.cloudfront.origin-facing`. Otherwise the API can also be reached over plain HTTP at the
+  `elasticbeanstalk.com` address.
+- **Turning it off:** terminating the Elastic Beanstalk environment stops the EC2 and IP charges; delete the
+  CloudFront distribution and the Amplify app separately.
 
-Run **Actions → Deploy to AWS Elastic Beanstalk → Run workflow** in this repo, and **Deploy to AWS (S3 +
-CloudFront)** in the frontend repo (or push to `main`). Then:
-
-- `https://dxxxx.cloudfront.net/api/journeys` should return `{"error": "Token is missing"}`: CloudFront reaches the
-  API. (The API exits at startup if it can't reach the database, so a running API also means the database is fine.)
-- `https://dxxxx.cloudfront.net/` should show the login page. Register, check the verification email, log in and
-  create a journey.
-
-If the environment turns red or the deploy fails: Elastic Beanstalk → environment → **Logs → Request logs → Last 100
-lines**, and look at `web.stdout.log`. A database problem shows up as `Could not initialise the database at ...`,
-usually a wrong `DATABASE_URL` or the security group rule from step 2c.
-
-## 7. Optional
-
-- **Your own domain** (e.g. `journeyplanningapp.bilitixi.org`): request a certificate in **ACM in us-east-1**
-  (CloudFront only uses certificates from that region), add the domain under the distribution's *Alternate domain
-  names* with that certificate, and create a CNAME record at your DNS provider pointing to `dxxxx.cloudfront.net`.
-  Then update `FRONTEND_URL`.
-- **Only allow traffic through CloudFront:** in the Elastic Beanstalk instance's security group, replace the inbound
-  HTTP rule from `0.0.0.0/0` with the managed prefix list `com.amazonaws.global.cloudfront.origin-facing`.
-  Otherwise the API can also be reached over plain HTTP at the `elasticbeanstalk.com` address.
-- **Moving data from Render's database to RDS** (not needed if you already use Neon): `pg_dump` from Render's external database URL, then restore into RDS. The RDS database
-  isn't reachable from the internet, so either restore from the Elastic Beanstalk instance, or briefly set the
-  database's *Public access* to Yes with an inbound rule for your IP only, restore, and turn it off again.
-- **Turning it off:** terminating the Elastic Beanstalk environment stops the EC2 and IP charges; an RDS database
-  must be stopped or deleted separately (a stopped database restarts automatically after 7 days).
+The frontend repo also contains a workflow for hosting it on S3 + CloudFront instead of Amplify
+(`.github/workflows/deploy-aws.yml`); it stays inactive unless its `S3_BUCKET` variable is set.
